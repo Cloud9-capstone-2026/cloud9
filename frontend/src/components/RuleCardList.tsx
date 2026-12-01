@@ -3,6 +3,7 @@ import { View, Text, Pressable, TextInput, StyleSheet } from 'react-native';
 import { C, shadow } from '../theme/tokens';
 import { RULES, MONEY_LABEL } from '../data/mock';
 import { useAppState } from '../state/AppState';
+import { RuleEffectBlock } from './RuleEffectBlock';
 
 function fmtMoney(n: number) {
   return n > 0 ? n.toLocaleString() : '';
@@ -20,7 +21,8 @@ export function rulesAllValid(ruleOn: Record<string, boolean>, ruleVal: Record<s
   return RULES.every((r) => !ruleInvalid(r.id, ruleOn, ruleVal, ruleMoney));
 }
 
-export function RuleCardList({ showBanner }: { showBanner?: boolean }) {
+// showEffect: 켜진 규칙 카드 아래 적용 전후 위반율 — 규칙 설정 화면에서만 켠다(튜토리얼은 업로드 전이라 끔)
+export function RuleCardList({ showBanner, showEffect }: { showBanner?: boolean; showEffect?: boolean }) {
   const { ruleOn, ruleVal, ruleMoney, toggleRule, setRuleVal, setRuleMoney } = useAppState();
 
   return (
@@ -71,6 +73,7 @@ export function RuleCardList({ showBanner }: { showBanner?: boolean }) {
                 <Text style={styles.errorText}>{invalid ? '값을 입력해주세요' : ''}</Text>
               </View>
             )}
+            {showEffect && on && <RuleEffectBlock ruleId={r.id} />}
           </View>
         );
       })}
