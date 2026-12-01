@@ -54,7 +54,7 @@ export function RulesSettingsScreen() {
       <Text style={text.screenTitle}>탐지 규칙 설정</Text>
       <Text style={[text.screenSubtitle, styles.subtitle]}>켜둔 규칙과 기준값으로 이상거래를 판정해요</Text>
       <View style={{ marginTop: 20 }}>
-        <RuleCardList showBanner />
+        <RuleCardList showBanner showEffect />
       </View>
     </Screen>
   );
