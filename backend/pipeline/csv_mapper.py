@@ -142,6 +142,18 @@ def _check_mapping_shape(mapping: dict) -> None:
         raise MappingError(f"필수 필드 매핑 없음: {missing}")
 
 
+def _standard_header_mapping(head_text: str) -> dict | None:
+    """LLM 장애 시 대체 — 앞부분에 필수 필드명이 그대로 있는 헤더 줄이 있으면
+    그 줄 기준 항등 매핑. 없으면 None(대체 불가 → 원래 오류 유지)."""
+    for i, line in enumerate(head_text.splitlines()):
+        cols = [c.strip().strip('"').lstrip("﻿").strip() for c in line.split(",")]
+        if set(FIELDS_REQUIRED) <= set(cols):
+            return {"header_row": i,
+                    "columns": {c: c for c in cols if c in FIELDS_ALL},
+                    "date_format": None}
+    return None
+
+
 # ─ 패스 2: 거래구분 값 매핑 (전체 고유값 기준) ─
 
 def get_value_mapping(values: list[str]) -> dict:
@@ -428,7 +440,16 @@ def map_file(raw: bytes, filename: str) -> pd.DataFrame:
     실패는 전부 MappingError로 승격 — 호출부는 이것 하나만 처리하면 된다.
     """
     try:
-        mapping = get_mapping(_read_head(raw, filename))
+        head = _read_head(raw, filename)
+        try:
+            mapping = get_mapping(head)
+        except MappingError as e:
+            # LLM 장애(호출 실패·한도 초과 등) 때 표준 양식 파일까지 막히지 않게 —
+            # 헤더가 이미 표준 필드명이면 코드가 직접 매핑한다. 그 외 양식은 그대로 실패.
+            mapping = _standard_header_mapping(head)
+            if mapping is None:
+                raise
+            logger.warning("LLM 매핑 실패, 표준 헤더로 대체: %s — %r", filename, e)
         df = _read_table(raw, filename, mapping["header_row"])
 
         kind_col = next(src for src, dst in mapping["columns"].items()
@@ -436,7 +457,14 @@ def map_file(raw: bytes, filename: str) -> pd.DataFrame:
         if kind_col not in df.columns:
             raise MappingError(f"거래구분 컬럼({kind_col!r})이 파일에 없음 — 헤더 줄 오인 의심")
         values = sorted(df[kind_col].dropna().astype(str).str.strip().unique())
-        value_map = get_value_mapping(values)
+        try:
+            value_map = get_value_mapping(values)
+        except MappingError as e:
+            # 값이 이미 표준(매수/매도)뿐이면 LLM 없이도 매핑이 자명하다.
+            if not values or not set(values) <= {"매수", "매도"}:
+                raise
+            value_map = {v: v for v in values}
+            logger.warning("LLM 값 매핑 실패, 표준 값으로 대체: %s — %r", filename, e)
 
         out, n_dropped = apply_mapping(df, mapping, value_map)
         validate(out, len(df), n_dropped)

@@ -448,3 +448,42 @@ def test_blank_or_dash_fee_defaults_to_zero():
     assert list(out["거래세"]) == [0, 0]
     assert list(out["수수료"]) == [0, 0]
     assert list(out["정산금액"]) == [100, 109]
+
+
+# ─ LLM 장애 시 표준 양식 대체 ─
+
+CSV_STANDARD = (
+    "﻿거래일자,종목명,거래구분,거래수량,거래단가,거래금액,수수료,거래세,정산금액\n"
+    "2026-11-24,셀트리온,매수,8,207000,1656000,248,0,-1656248\n"
+    "2026-11-26,셀트리온,매도,8,216500,1732000,260,3118,1728622\n"
+).encode("utf-8")
+
+
+def test_llm_dead_standard_header_falls_back(monkeypatch):
+    """LLM이 두 번 다 죽어도 헤더·값이 이미 표준이면 코드가 직접 매핑한다."""
+    fake_llm(monkeypatch, [RuntimeError("죽음")])
+    out = map_file(CSV_STANDARD, "standard.csv")
+    assert len(out) == 2
+    assert list(out["거래구분"]) == ["매수", "매도"]
+    assert out.loc[1, "거래세"] == 3118
+
+
+def test_llm_dead_nonstandard_values_still_error(monkeypatch):
+    """헤더는 표준이어도 거래구분 값이 표준이 아니면 대체하지 않고 실패."""
+    raw = CSV_STANDARD.decode("utf-8").replace(",매수,", ",현금매수,").encode("utf-8")
+    fake_llm(monkeypatch, [RuntimeError("죽음")])
+    with pytest.raises(MappingError, match="LLM"):
+        map_file(raw, "standard_odd_values.csv")
+
+
+def test_llm_ok_standard_header_uses_llm(monkeypatch):
+    """LLM이 살아 있으면 대체 경로를 쓰지 않는다(호출 2회 그대로)."""
+    calls = fake_llm(monkeypatch, [
+        j({"header_row": 0,
+           "columns": {c: c for c in csv_mapper.FIELDS_ALL},
+           "date_format": "%Y-%m-%d"}),
+        j({"매수": "매수", "매도": "매도"}),
+    ])
+    out = map_file(CSV_STANDARD, "standard.csv")
+    assert len(out) == 2
+    assert len(calls) == 2
