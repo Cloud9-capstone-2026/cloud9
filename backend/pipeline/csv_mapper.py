@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import re
+import time
 
 import pandas as pd
 
@@ -36,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 GEMINI_MODEL = "gemini-3.1-flash-lite"
 HEAD_LINES = 15  # LLM에 보여주는 파일 앞부분 (헤더 탐지 + 컬럼 매핑용)
+# 호출 1회 상한(ms). SDK 기본값은 무제한이라 응답 없이 멈추면 대체 경로까지 못 감.
+LLM_TIMEOUT_MS = 10_000
+# 재시도 간 대기(초). 503(일시 과부하)은 바로 다시 부르면 또 걸린다. 개수+1 = 총 시도 횟수.
+LLM_RETRY_DELAYS = (1, 2)
 
 # Trade 테이블(orm.Trade) 필드 — 저장 대상 스키마
 FIELDS_ALL = ["거래일자", "종목명", "거래구분", "거래수량", "거래단가",
@@ -61,7 +66,10 @@ def _call_llm(prompt: str) -> str:
     # 경로 명시: .env는 backend/에 있는데 CWD는 실행 방식마다 달라서
     # (레포 루트 pytest vs backend에서 uvicorn) 기본 탐색에 맡기지 않는다.
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+    from google.genai import types
+
+    client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"),
+                          http_options=types.HttpOptions(timeout=LLM_TIMEOUT_MS))
     response = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
     return response.text
 
@@ -76,14 +84,24 @@ def _parse_json(text: str) -> dict:
     return json.loads(text)
 
 
+def _sleep(seconds: float) -> None:
+    """재시도 대기 — 테스트에서 대체하는 이음새."""
+    time.sleep(seconds)
+
+
 def _ask(prompt: str) -> dict:
-    """LLM에 JSON 응답을 요청 — 실패(호출·파싱) 시 1회 재시도 후 MappingError."""
+    """LLM에 JSON 응답을 요청 — 실패 시 LLM_RETRY_DELAYS 간격으로 재시도,
+    전부 실패하면 MappingError."""
     last = None
-    for _ in range(2):
+    for attempt in range(len(LLM_RETRY_DELAYS) + 1):
+        if attempt:
+            _sleep(LLM_RETRY_DELAYS[attempt - 1])
         try:
             return _parse_json(_call_llm(prompt))
-        except Exception as e:  # noqa: BLE001 — 원인 무관하게 재시도 1회
+        except Exception as e:  # noqa: BLE001 — 원인 무관하게 재시도
             last = e
+            logger.info("LLM 호출 실패 (%d/%d): %r",
+                        attempt + 1, len(LLM_RETRY_DELAYS) + 1, e)
     raise MappingError(f"LLM 매핑 응답 실패: {last!r}")
 
 
