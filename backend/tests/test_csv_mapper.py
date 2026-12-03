@@ -22,6 +22,12 @@ from pipeline.csv_mapper import (
     validate,
 )
 
+@pytest.fixture(autouse=True)
+def _no_retry_sleep(monkeypatch):
+    """재시도 대기를 기록만 하고 실제로는 안 기다린다."""
+    slept = []
+    monkeypatch.setattr(csv_mapper, "_sleep", slept.append)
+    return slept
 
 def fake_llm(monkeypatch, responses: list):
     """_call_llm을 대체 — 호출 순서대로 responses를 반환(Exception이면 raise)."""
@@ -312,6 +318,14 @@ def test_llm_two_failures_is_mapping_error(monkeypatch):
     with pytest.raises(MappingError, match="LLM"):
         map_file(CSV_SIMPLE, "dead.csv")
 
+def test_llm_503_twice_then_success_with_backoff(monkeypatch, _no_retry_sleep):
+    """503이 두 번 나도 대기 후 세 번째에 성공하면 정상 처리."""
+    fake_llm(monkeypatch, [RuntimeError("503 UNAVAILABLE"),
+                           RuntimeError("503 UNAVAILABLE"),
+                           j(MAP_SIMPLE), j(VALUES_SIMPLE)])
+    out = map_file(CSV_SIMPLE, "busy.csv")
+    assert len(out) == 2
+    assert _no_retry_sleep == [1, 2]
 
 def test_markdown_fenced_json_accepted(monkeypatch):
     """LLM이 ```json 펜스로 감싸 답해도 파싱된다."""
