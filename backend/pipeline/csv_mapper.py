@@ -120,7 +120,7 @@ def get_mapping(head_text: str) -> dict:
 표준 필드 (의미):
 - 거래일자: 거래(체결) 날짜
 - 종목명: 종목 이름
-- 거래구분: 매수/매도 구분
+- 거래구분: 거래 종류를 나타내는 열(매수·매도 외에 입출금·배당·청약 같은 값이 섞여 있어도 이 열)
 - 거래수량: 체결 수량
 - 거래단가: 체결 단가(1주당 가격)
 - 거래금액: 총 거래대금
@@ -142,6 +142,15 @@ def get_mapping(head_text: str) -> dict:
     return mapping
 
 
+def _required_missing(targets) -> list[str]:
+    """필수 필드 중 빠진 것. 거래단가는 거래금액·거래수량으로 계산할 수 있으면 면제
+    (미래에셋 '간단히 보기'처럼 단가 열이 없는 양식, 2026-12-11)."""
+    got = set(targets)
+    if "거래금액" in got and "거래수량" in got:
+        got.add("거래단가")
+    return [f for f in FIELDS_REQUIRED if f not in got]
+
+
 def _check_mapping_shape(mapping: dict) -> None:
     if not isinstance(mapping.get("header_row"), int) or mapping["header_row"] < 0:
         raise MappingError(f"매핑표 header_row 이상: {mapping.get('header_row')!r}")
@@ -155,7 +164,7 @@ def _check_mapping_shape(mapping: dict) -> None:
     dup = {t for t in targets if targets.count(t) > 1}
     if dup:
         raise MappingError(f"표준 필드에 원본 컬럼이 중복 매핑됨: {sorted(dup)}")
-    missing = [f for f in FIELDS_REQUIRED if f not in targets]
+    missing = _required_missing(targets)
     if missing:
         raise MappingError(f"필수 필드 매핑 없음: {missing}")
 
@@ -181,7 +190,8 @@ def get_value_mapping(values: list[str]) -> dict:
 각 값을 분류하세요:
 - 주식을 사는 거래(현금매수, 신용매수 등) → "매수"
 - 주식을 파는 거래(현금매도, 매도상환 등) → "매도"
-- 주식 거래가 아닌 것(입금, 출금, 이체, 배당, 이자 등) → null
+- 주식 거래가 아닌 것(입금, 출금, 이체, 배당, 이자, 공모주 청약·청약대금·환불 등 주식 수량이 움직이지 않는 것) → null
+- 공모주 입고(배정)처럼 주식이 실제로 들어오는 것 → "매수"
 
 반드시 아래 JSON 형식으로만, 목록의 모든 값을 빠짐없이 포함해서 답하세요:
 {{"<원본 값>": "매수" | "매도" | null, ...}}"""
@@ -226,7 +236,44 @@ def _load_html_grid(raw: bytes) -> pd.DataFrame:
     tables = pd.read_html(io.StringIO(_decode(raw)), header=None)
     if not tables:
         raise MappingError("HTML에서 표를 찾지 못함")
-    return max(tables, key=lambda t: t.size).reset_index(drop=True)
+    return _flatten_grid(max(tables, key=lambda t: t.size).reset_index(drop=True))
+
+
+def _is_date_cell(v) -> bool:
+    return bool(re.fullmatch(rf"\s*{_DATE_SHAPE}\s*", str(v)))  # _DATE_SHAPE는 아래 마스킹 절에 정의
+
+
+def _flatten_grid(df: pd.DataFrame) -> pd.DataFrame:
+    """read_html은 <thead>가 있으면 header=None이어도 그 줄을 열 이름으로 흡수한다
+    (미래에셋·한투·신한). 그러면 LLM에 보내는 앞부분에 열 이름 줄이 사라져
+    header_row를 못 찾는다(2026-12-11 실측). 열 이름을 다시 맨 위 행으로 내리고,
+    머리글이 두 줄이고 기록 하나가 두 줄인 양식(한투·신한)은 짝수·홀수 행을 옆으로
+    이어 붙여 "머리글 한 줄 + 기록 한 줄" 격자로 만든다. 판별 규칙: 윗줄 첫 칸은
+    날짜, 아랫줄 첫 칸은 날짜가 아님 — 이 규칙에 안 맞는 두 줄 양식은 못 잡는다."""
+    cols = df.columns
+    if not isinstance(cols, pd.MultiIndex) and pd.api.types.is_integer_dtype(cols):
+        return df  # <thead> 없음 — 머리글이 이미 본문 행에 있다(키움)
+    if isinstance(cols, pd.MultiIndex):
+        levels = [list(cols.get_level_values(i)) for i in range(cols.nlevels)]
+        levels = [lv for lv in levels if len(set(lv)) > 1]  # "(단위: 원)" 같은 제목 단 제거
+    else:
+        levels = [list(cols)]
+    body = df.reset_index(drop=True)
+    if len(levels) == 2 and len(body) >= 2 and len(body) % 2 == 0:
+        first = body.iloc[:, 0]
+        upper = first.iloc[0::2].map(_is_date_cell)
+        lower = first.iloc[1::2].map(_is_date_cell)
+        if upper.mean() >= 0.8 and lower.mean() <= 0.2:
+            a = body.iloc[0::2].reset_index(drop=True)
+            b = body.iloc[1::2].reset_index(drop=True)
+            names = [str(c).strip() for c in levels[0]]
+            names += [n if n not in names else f"{n}(2)" for n in (str(c).strip() for c in levels[1])]
+            wide = pd.concat([a, b], axis=1, ignore_index=True)
+            levels = [names]
+            body = wide
+    header_rows = pd.DataFrame([[str(c).strip() for c in lv] for lv in levels])
+    body.columns = range(body.shape[1])
+    return pd.concat([header_rows, body], ignore_index=True)
 
 
 def _load_grid(raw: bytes, filename: str) -> pd.DataFrame | None:
@@ -349,7 +396,7 @@ def apply_mapping(df: pd.DataFrame, mapping: dict, value_map: dict):
     rename = {src: dst for src, dst in mapping["columns"].items()
               if dst and src in df.columns}
     got = set(rename.values())
-    missing = [f for f in FIELDS_REQUIRED if f not in got]
+    missing = _required_missing(got)
     if missing:  # 매핑표의 원본 컬럼명이 실제 파일에 없음 (헤더 줄 오인 등)
         raise MappingError(f"매핑된 원본 컬럼이 파일에 없음 — 필수 필드 누락: {missing}")
     out = df.rename(columns=rename)[list(got)].copy()
@@ -390,6 +437,8 @@ def apply_mapping(df: pd.DataFrame, mapping: dict, value_map: dict):
     # 없는 필드 기본값 (Trade 테이블이 NOT NULL). 칸은 있는데 값이 비었거나
     # "-"(매수 행 거래세 등 — 위 변환에서 NaN)인 경우도 같은 기본값 — 안 채우면
     # 저장 단계 int(NaN)에서 터진다.
+    if "거래단가" not in out.columns:  # 단가 열 없는 양식 — 금액/수량 (소수면 validate가 거부)
+        out["거래단가"] = out["거래금액"] / out["거래수량"]
     if "거래금액" not in out.columns:
         out["거래금액"] = out["거래수량"] * out["거래단가"]
     for col in ("수수료", "거래세"):

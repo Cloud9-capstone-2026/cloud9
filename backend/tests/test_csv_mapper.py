@@ -501,3 +501,76 @@ def test_llm_ok_standard_header_uses_llm(monkeypatch):
     out = map_file(CSV_STANDARD, "standard.csv")
     assert len(out) == 2
     assert len(calls) == 2
+
+
+# ─ <thead> 머리글 + 두 줄 양식 (한투·신한) / 단가 열 없는 양식 (미래에셋) ─
+
+HTML_TWO_LINE = """
+<html><body><table>
+<thead>
+<tr><th colspan="5">(단위: 원)</th></tr>
+<tr><th>거래일</th><th>종목명</th><th>거래수량</th><th>거래금액</th><th>수수료</th></tr>
+<tr><th>거래종류</th><th>잔고번호</th><th>거래단가</th><th>정산금액</th><th>거래세</th></tr>
+</thead>
+<tbody>
+<tr><td>2026.04.02</td><td>리센스메디컬</td><td>1</td><td>37,650</td><td>75</td></tr>
+<tr><td>코스닥주식매도</td><td></td><td>37,650</td><td>37,575</td><td>0</td></tr>
+<tr><td>2026.03.31</td><td></td><td>0</td><td>25,575</td><td>0</td></tr>
+<tr><td>오픈뱅킹이체출금</td><td></td><td>0</td><td>25,575</td><td>0</td></tr>
+<tr><td>2026.03.27</td><td>한패스</td><td>2</td><td>89,300</td><td>89</td></tr>
+<tr><td>코스닥주식매수</td><td></td><td>44,650</td><td>89,389</td><td>0</td></tr>
+</tbody></table></body></html>
+""".encode("utf-8")
+
+
+def test_two_line_layout_unfolded_and_header_restored(monkeypatch):
+    """머리글 두 줄·기록 두 줄 양식 → LLM은 '머리글 한 줄 + 기록 한 줄' 격자를 본다."""
+    from pipeline.csv_mapper import _read_head
+    head = _read_head(HTML_TWO_LINE, "한투.xls")
+    lines = head.splitlines()
+    assert lines[0].startswith("거래일,종목명,거래수량,거래금액,수수료,거래종류,잔고번호,거래단가")
+    assert len(lines) == 1 + 3  # 머리글 1 + 기록 3 (여섯 줄이 셋으로)
+
+    calls = fake_llm(monkeypatch, [
+        j({"header_row": 0,
+           "columns": {"거래일": "거래일자", "종목명": "종목명", "거래종류": "거래구분",
+                       "거래수량": "거래수량", "거래단가": "거래단가", "거래금액": "거래금액",
+                       "수수료": "수수료", "거래세": "거래세", "정산금액": "정산금액"},
+           "date_format": "%Y.%m.%d"}),
+        j({"코스닥주식매도": "매도", "오픈뱅킹이체출금": None, "코스닥주식매수": "매수"}),
+    ])
+    out = map_file(HTML_TWO_LINE, "한투.xls")
+    assert list(out["거래구분"]) == ["매수", "매도"]  # 시간순
+    assert out.loc[0, "종목명"] == "한패스" and out.loc[0, "거래단가"] == 44650
+    assert out.loc[1, "거래금액"] == 37650 and out.loc[1, "정산금액"] == 37575
+
+
+CSV_NO_PRICE = (
+    "거래일자,거래종류,종목명,거래수량,거래금액,수수료\n"
+    "2026.09.02,주식매수,삼성전자,10,698000,104\n"
+    "2026.09.15,주식매도,삼성전자,10,712000,106\n"
+).encode("utf-8")
+
+
+def test_missing_unit_price_derived_from_amount(monkeypatch):
+    """단가 열이 없는 양식 — 거래금액/거래수량으로 채운다."""
+    fake_llm(monkeypatch, [
+        j({"header_row": 0,
+           "columns": {"거래일자": "거래일자", "거래종류": "거래구분", "종목명": "종목명",
+                       "거래수량": "거래수량", "거래금액": "거래금액", "수수료": "수수료"},
+           "date_format": "%Y.%m.%d"}),
+        j({"주식매수": "매수", "주식매도": "매도"}),
+    ])
+    out = map_file(CSV_NO_PRICE, "mirae.csv")
+    assert list(out["거래단가"]) == [69800, 71200]
+
+
+def test_missing_unit_price_without_amount_still_required(monkeypatch):
+    fake_llm(monkeypatch, [
+        j({"header_row": 0,
+           "columns": {"거래일자": "거래일자", "거래종류": "거래구분", "종목명": "종목명",
+                       "거래수량": "거래수량"},
+           "date_format": "%Y.%m.%d"}),
+    ])
+    with pytest.raises(MappingError, match="필수 필드"):
+        map_file(CSV_NO_PRICE, "mirae.csv")

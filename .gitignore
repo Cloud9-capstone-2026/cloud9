@@ -34,3 +34,5 @@ ml/artifacts/
 PROCESS.md
 # 복권성 순위표 — make_lott_table.py 산출물, Release 자산으로 배포
 data/lott_ranks.csv
+# 증권사 거래내역 원본·수정본 — 개인 거래내역, 커밋 금지
+거래내역/
